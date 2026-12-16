@@ -21,6 +21,7 @@ import type {
   LotRegistryPort,
   PayoutPort,
 } from './ports';
+import { DeviceWallet, type DeviceWalletOptions } from './wallet/DeviceWallet';
 import { FreighterWallet, type FreighterApi } from './wallet/FreighterWallet';
 
 export * from './ports';
@@ -54,6 +55,17 @@ export const chain: Chain = {
   attestations: new SimulatedAttestations(),
   payout: new SimulatedPayout(),
 };
+
+/**
+ * Activa la billetera real del teléfono como `chain.wallets.device` (#91).
+ * La elección por configuración llega con #118; hasta entonces el valor por
+ * defecto sigue siendo la simulada, igual que Freighter para el comprador.
+ */
+export function useDeviceWallet(options?: DeviceWalletOptions): DeviceWallet {
+  const wallet = new DeviceWallet(options);
+  chain.wallets.device = wallet;
+  return wallet;
+}
 
 /**
  * Permite elegir la billetera del comprador para el flujo de compra (#115).
