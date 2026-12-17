@@ -31,6 +31,7 @@ import {
   type Transaction,
 } from '@stellar/stellar-sdk';
 import type { DeviceWalletPort, UnsignedTransaction } from '../ports';
+import testnetDeployments from '../../../../contracts/deployments/testnet.json';
 
 /** Iteraciones PBKDF2-SHA256 (corrección de seguridad de #91: al menos 600 000). */
 export const DEVICE_WALLET_PBKDF2_ITERATIONS = 600_000;
@@ -48,18 +49,35 @@ export const DEVICE_WALLET_MAX_PIN_ATTEMPTS = 5;
 export const DEVICE_WALLET_PIN_COOLDOWN_MS = 5 * 60_000;
 
 /**
- * Lista blanca por defecto (#97): contratos de `contracts/deployments/testnet.json`.
- * La lista vacía de funciones significa "cualquier función de este contrato";
- * una lista con nombres restringe a esas funciones. El escrow de Trustless
- * Work de cada compra y el contrato del activo (USDC) se agregan por opciones
- * cuando se conoce su ID, porque cambian por compra/red.
+ * Forma mínima de `contracts/deployments/testnet.json` (y de la configuración
+ * de red de #118 cuando exista): solo se lee el ID de `lot_passport`.
  */
-export const DEVICE_WALLET_DEFAULT_ALLOWLIST: Record<string, string[]> = {
-  // lot_passport (testnet)
-  CAPXWYKU5GESGPZ57LNRCLOVHSBGDOZQVAWC6CWIQ655RSZ2ZGZI2BO7: ['register_lot'],
-  // attestation_registry (testnet, material de Attest Protocol según ADR-005)
-  CAIYZNZIFHFU357CVFC5UF2YNHBI7KPVORPOGHOBN2HBI4EDQQGIUNHT: [],
-};
+export interface DeviceWalletDeployments {
+  contracts?: {
+    lotPassport?: string;
+  };
+}
+
+/**
+ * Lista blanca de #97 desde la configuración de despliegue: ningún ID va
+ * escrito a mano en el código, así un redespliegue (p. ej. #429) solo cambia
+ * `contracts/deployments/testnet.json` y la billetera sigue firmando
+ * `register_lot`. Solo `lot_passport` con esa única función:
+ * `attestation_registry` es material didáctico (AGENTS.md, regla 2) y no va
+ * en la lista. El escrow de Trustless Work de cada compra y el contrato del
+ * activo (USDC) se agregan por opciones cuando se conoce su ID, porque
+ * cambian por compra/red.
+ */
+export function deviceWalletAllowlistFromDeployments(
+  deployments: DeviceWalletDeployments,
+): Record<string, string[]> {
+  const lotPassport = deployments.contracts?.lotPassport;
+  return lotPassport ? { [lotPassport]: ['register_lot'] } : {};
+}
+
+/** Lista blanca por defecto: la de `contracts/deployments/testnet.json`. */
+export const DEVICE_WALLET_DEFAULT_ALLOWLIST: Record<string, string[]> =
+  deviceWalletAllowlistFromDeployments(testnetDeployments);
 
 /** Operaciones clásicas que esta billetera puede firmar. Todo lo demás se rechaza. */
 const ALLOWED_CLASSIC_OPERATIONS = new Set([
@@ -73,8 +91,10 @@ const ALLOWED_CLASSIC_OPERATIONS = new Set([
 export interface DeviceWalletChargeEvent {
   /** Dirección pública de la cuenta que firmó. Nunca la llave. */
   address: string;
-  /** Monto total que sale de la cuenta en esta firma, en unidades del activo. */
+  /** Monto que sale de la cuenta en el primer activo de la firma. */
   amount: number;
+  /** Montos que salen, por activo. Nunca se suman activos distintos. */
+  amounts: Record<string, number>;
   /** Destino del primer retiro, si la transacción lo declara. */
   destination: string | null;
   /** Momento de la firma (ms). */
@@ -109,6 +129,11 @@ export interface DeviceWalletOptions {
   storage?: DeviceWalletStorage;
   /** Contratos/funciones permitidos (#97). Reemplaza la lista por defecto. */
   allowlist?: Record<string, string[]>;
+  /**
+   * Configuración de despliegue/red (#118) de donde sale la lista blanca si
+   * no se pasa `allowlist`. Por defecto, `contracts/deployments/testnet.json`.
+   */
+  deployments?: DeviceWalletDeployments;
   /** Límite por cobro en unidades del activo. Por defecto DEVICE_WALLET_MAX_WITHDRAWAL. */
   maxWithdrawal?: number;
   /** Aviso en cada cobro. El envío real (p. ej. WhatsApp) no es parte de #91. */
@@ -238,6 +263,8 @@ function seedToPkcs8(seed: Uint8Array): Uint8Array {
 
 interface Outflow {
   amount: number;
+  /** Activo del retiro: 'XLM', 'CÓDIGO:emisor' o el ID del contrato del token. */
+  asset: string;
   destination: string | null;
 }
 
@@ -249,10 +276,19 @@ export class DeviceWallet implements DeviceWalletPort {
   private readonly now: () => number;
   private readonly forceEncryptedSeed: boolean;
   private readonly listeners = new Set<DeviceWalletChargeListener>();
+  /**
+   * Cola que serializa crear/restaurar/firmar en esta instancia: dos firmas
+   * a la vez no pueden pisarse el conteo de PIN equivocados.
+   */
+  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: DeviceWalletOptions = {}) {
     this.storage = options.storage ?? new IndexedDbDeviceWalletStorage();
-    this.allowlist = options.allowlist ?? DEVICE_WALLET_DEFAULT_ALLOWLIST;
+    this.allowlist =
+      options.allowlist ??
+      (options.deployments
+        ? deviceWalletAllowlistFromDeployments(options.deployments)
+        : DEVICE_WALLET_DEFAULT_ALLOWLIST);
     this.maxWithdrawal = options.maxWithdrawal ?? DEVICE_WALLET_MAX_WITHDRAWAL;
     this.now = options.now ?? (() => Date.now());
     this.forceEncryptedSeed = options.forceEncryptedSeed ?? false;
@@ -273,7 +309,20 @@ export class DeviceWallet implements DeviceWalletPort {
     return (await this.storage.get())?.address ?? null;
   }
 
-  async createAccount(pin: string): Promise<{ address: string; recoveryCard: string }> {
+  /** Ejecuta una operación a la vez, en orden de llegada. */
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(operation, operation);
+    this.queue = result.catch(() => undefined);
+    return result;
+  }
+
+  createAccount(pin: string): Promise<{ address: string; recoveryCard: string }> {
+    return this.enqueue(() => this.createAccountLocked(pin));
+  }
+
+  private async createAccountLocked(
+    pin: string,
+  ): Promise<{ address: string; recoveryCard: string }> {
     assertPin(pin);
     if (await this.hasAccount()) {
       throw new Error('Ya hay una cuenta en este teléfono.');
@@ -283,12 +332,32 @@ export class DeviceWallet implements DeviceWalletPort {
     return { address: keypair.publicKey(), recoveryCard: recoveryCardText(keypair.secret()) };
   }
 
-  async restoreAccount(recoveryCard: string, newPin: string): Promise<{ address: string }> {
+  restoreAccount(
+    recoveryCard: string,
+    newPin: string,
+    options?: { replace?: boolean },
+  ): Promise<{ address: string }> {
+    return this.enqueue(() => this.restoreAccountLocked(recoveryCard, newPin, options));
+  }
+
+  private async restoreAccountLocked(
+    recoveryCard: string,
+    newPin: string,
+    options?: { replace?: boolean },
+  ): Promise<{ address: string }> {
     assertPin(newPin);
     const secret = parseRecoveryCard(recoveryCard);
     if (!secret) {
       // Tarjeta equivocada: no se crea ninguna cuenta.
       throw new Error('Esa tarjeta no es válida. Revisa el texto e inténtalo otra vez.');
+    }
+    // Nunca sobrescribir en silencio: la cuenta que ya está en el teléfono
+    // puede no tener tarjeta de recuperación y se perdería para siempre.
+    // Reemplazarla exige pedirlo de forma explícita.
+    if (!options?.replace && (await this.hasAccount())) {
+      throw new Error(
+        'Ya hay una cuenta en este teléfono. No se reemplazó: si esa cuenta no tiene tarjeta de recuperación, se perdería.',
+      );
     }
     const keypair = Keypair.fromSecret(secret);
     await this.storeKeypair(keypair, newPin);
@@ -299,7 +368,11 @@ export class DeviceWallet implements DeviceWalletPort {
    * Firma si la transacción pasa la lista blanca (#97) y el límite por cobro.
    * El PIN incorrecto no firma y cuenta para la espera.
    */
-  async sign(tx: UnsignedTransaction, pin: string): Promise<string> {
+  sign(tx: UnsignedTransaction, pin: string): Promise<string> {
+    return this.enqueue(() => this.signLocked(tx, pin));
+  }
+
+  private async signLocked(tx: UnsignedTransaction, pin: string): Promise<string> {
     assertPin(pin);
     const record = await this.storage.get();
     if (!record) throw new Error('Todavía no hay una cuenta en este teléfono.');
@@ -314,10 +387,15 @@ export class DeviceWallet implements DeviceWalletPort {
 
     // Lista blanca y límite ANTES de pedir la llave: nada fuera de la lista se firma.
     const outflows = this.inspect(inner, record.address);
-    const totalOut = outflows.reduce((sum, outflow) => sum + outflow.amount, 0);
-    if (totalOut > this.maxWithdrawal) {
+    // El límite es por activo: nunca se suman montos de activos distintos
+    // (p. ej. XLM y USDC) como si fueran el mismo dinero.
+    const amounts: Record<string, number> = {};
+    for (const outflow of outflows) {
+      amounts[outflow.asset] = (amounts[outflow.asset] ?? 0) + outflow.amount;
+    }
+    if (Object.values(amounts).some((amount) => amount > this.maxWithdrawal)) {
       throw new Error(
-        `Este cobro supera el límite por firma (${this.maxWithdrawal}). No se firmó nada.`,
+        `Este cobro supera el límite por firma (${this.maxWithdrawal} por activo). No se firmó nada.`,
       );
     }
 
@@ -328,10 +406,11 @@ export class DeviceWallet implements DeviceWalletPort {
       // La CryptoKey desenvuelta se descarta al salir; no queda guardada.
     }
 
-    if (totalOut > 0) {
+    if (outflows.length > 0) {
       const event: DeviceWalletChargeEvent = {
         address: record.address,
-        amount: totalOut,
+        amount: amounts[outflows[0].asset] ?? 0,
+        amounts,
         destination: outflows[0]?.destination ?? null,
         at: this.now(),
       };
@@ -406,9 +485,10 @@ export class DeviceWallet implements DeviceWalletPort {
     record: DeviceWalletRecord,
     pin: string,
   ): Promise<(payload: Uint8Array) => Promise<Uint8Array>> {
-    const wrapKey = await deriveWrapKey(pin, fromBase64(record.salt), record.iterations);
-    const iv = fromBase64(record.iv);
+    let signBytes: (payload: Uint8Array) => Promise<Uint8Array>;
     try {
+      const wrapKey = await deriveWrapKey(pin, fromBase64(record.salt), record.iterations);
+      const iv = fromBase64(record.iv);
       if (record.mode === 'wrapped') {
         const edKey = await subtle().unwrapKey(
           'pkcs8',
@@ -419,34 +499,49 @@ export class DeviceWallet implements DeviceWalletPort {
           false, // no exportable: exportKey debe fallar
           ['sign'],
         );
-        await this.resetAttempts(record);
-        return async (payload) =>
+        signBytes = async (payload) =>
           new Uint8Array(await subtle().sign('Ed25519', edKey, payload as BufferSource));
+      } else {
+        const seed = new Uint8Array(
+          await subtle().decrypt(
+            { name: 'AES-GCM', iv: iv as BufferSource },
+            wrapKey,
+            fromBase64(record.wrappedKey) as BufferSource,
+          ),
+        );
+        const keypair = Keypair.fromRawEd25519Seed(seed);
+        seed.fill(0);
+        signBytes = async (payload) => new Uint8Array(keypair.sign(payload));
       }
-      const seed = new Uint8Array(
-        await subtle().decrypt(
-          { name: 'AES-GCM', iv: iv as BufferSource },
-          wrapKey,
-          fromBase64(record.wrappedKey) as BufferSource,
-        ),
-      );
-      await this.resetAttempts(record);
-      const keypair = Keypair.fromRawEd25519Seed(seed);
-      seed.fill(0);
-      return async (payload) => new Uint8Array(keypair.sign(payload));
-    } catch {
-      await this.registerFailedAttempt(record);
-      throw new Error('PIN incorrecto. No se firmó nada.');
+    } catch (error) {
+      // Solo un fallo de autenticación AES-GCM (OperationError) cuenta como
+      // PIN equivocado; con AES-GCM eso incluye un registro dañado, que no
+      // se puede distinguir de un PIN incorrecto. Cualquier otro error (un
+      // registro ilegible, un navegador sin soporte) no es culpa del PIN y
+      // no debe acercar la espera a quien escribió bien su PIN.
+      if (error instanceof Error && error.name === 'OperationError') {
+        await this.registerFailedAttempt();
+        throw new Error('PIN incorrecto. No se firmó nada.');
+      }
+      throw new Error('No se pudo abrir la cuenta en este teléfono. No se firmó nada.');
     }
+    await this.resetAttempts();
+    return signBytes;
   }
 
-  private async resetAttempts(record: DeviceWalletRecord): Promise<void> {
-    if (record.failedAttempts !== 0 || record.lockedUntil !== 0) {
+  private async resetAttempts(): Promise<void> {
+    // Se relee el registro: nunca se escribe sobre una copia vieja.
+    const record = await this.storage.get();
+    if (record && (record.failedAttempts !== 0 || record.lockedUntil !== 0)) {
       await this.storage.set({ ...record, failedAttempts: 0, lockedUntil: 0 });
     }
   }
 
-  private async registerFailedAttempt(record: DeviceWalletRecord): Promise<void> {
+  private async registerFailedAttempt(): Promise<void> {
+    // Se relee el registro antes de sumar: un intento fallido no se pierde
+    // aunque otra firma haya escrito entre la lectura inicial y esta.
+    const record = await this.storage.get();
+    if (!record) return;
     const failedAttempts = record.failedAttempts + 1;
     const lockedUntil =
       failedAttempts >= DEVICE_WALLET_MAX_PIN_ATTEMPTS
@@ -508,14 +603,19 @@ export class DeviceWallet implements DeviceWalletPort {
       }
       const source = op.source ?? tx.source;
       if (op.type === 'payment' && source === address) {
-        outflows.push({ amount: Number(op.amount), destination: op.destination });
+        outflows.push({
+          amount: Number(op.amount),
+          asset: assetKey(op.asset),
+          destination: op.destination,
+        });
       }
       if (
         (op.type === 'pathPaymentStrictSend' || op.type === 'pathPaymentStrictReceive') &&
         source === address
       ) {
         const amount = op.type === 'pathPaymentStrictSend' ? op.sendAmount : op.destAmount;
-        outflows.push({ amount: Number(amount), destination: op.destination });
+        const asset = op.type === 'pathPaymentStrictSend' ? op.sendAsset : op.destAsset;
+        outflows.push({ amount: Number(amount), asset: assetKey(asset), destination: op.destination });
       }
       if (op.type === 'invokeHostFunction') {
         const func = op.func as unknown as HostFunctionShape;
@@ -569,6 +669,8 @@ export class DeviceWallet implements DeviceWalletPort {
       if (from === address) {
         outflows.push({
           amount: args[2] ? scValToAmount(args[2]) : Number.POSITIVE_INFINITY,
+          // El activo de un transfer Soroban es su contrato: límite por contrato.
+          asset: contractId ?? 'desconocido',
           destination: args[1] ? scValAddressToString(args[1]) : null,
         });
       }
@@ -603,6 +705,15 @@ interface ScValShape {
   i128?: { hi: bigint; lo: bigint };
   u64?: bigint;
   i64?: bigint;
+}
+
+/** Clave de activo para el límite por activo: 'XLM' o 'CÓDIGO:emisor'. */
+function assetKey(asset: {
+  isNative(): boolean;
+  getCode(): string;
+  getIssuer(): string | undefined;
+}): string {
+  return asset.isNative() ? 'XLM' : `${asset.getCode()}:${asset.getIssuer()}`;
 }
 
 function scAddressToString(value: unknown): string | null {

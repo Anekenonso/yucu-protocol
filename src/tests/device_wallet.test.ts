@@ -19,15 +19,24 @@ import {
   nativeToScVal,
   xdr,
 } from '@stellar/stellar-sdk';
+import { readFileSync } from 'node:fs';
 import {
+  DEVICE_WALLET_DEFAULT_ALLOWLIST,
   DEVICE_WALLET_MAX_WITHDRAWAL,
   DeviceWallet,
   MemoryDeviceWalletStorage,
+  deviceWalletAllowlistFromDeployments,
   type DeviceWalletChargeEvent,
 } from '../core/chain/wallet/DeviceWallet';
 import type { UnsignedTransaction } from '../core/chain/ports';
 
-const LOT_PASSPORT = 'CAPXWYKU5GESGPZ57LNRCLOVHSBGDOZQVAWC6CWIQ655RSZ2ZGZI2BO7';
+// Los IDs salen de la configuración de despliegue, nunca escritos a mano:
+// un redespliegue solo cambia testnet.json y estas pruebas lo siguen.
+const deployments = JSON.parse(
+  readFileSync('contracts/deployments/testnet.json', 'utf8'),
+) as { contracts: { lotPassport: string; attestationRegistry: string } };
+const LOT_PASSPORT = deployments.contracts.lotPassport;
+const ATTESTATION_REGISTRY = deployments.contracts.attestationRegistry;
 const TOKEN_CONTRACT = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
 
 function paymentTx(source: string, amount: string): UnsignedTransaction {
@@ -44,6 +53,27 @@ function paymentTx(source: string, amount: string): UnsignedTransaction {
     )
     .setTimeout(0)
     .build();
+  return { xdr: tx.toXDR(), networkPassphrase: Networks.TESTNET, summary: 'Cobro de prueba' };
+}
+
+function multiPaymentTx(
+  source: string,
+  payments: { asset: Asset; amount: string }[],
+): UnsignedTransaction {
+  const builder = new TransactionBuilder(new Account(source, '1'), {
+    fee: '100',
+    networkPassphrase: Networks.TESTNET,
+  });
+  for (const payment of payments) {
+    builder.addOperation(
+      Operation.payment({
+        destination: Keypair.random().publicKey(),
+        asset: payment.asset,
+        amount: payment.amount,
+      }),
+    );
+  }
+  const tx = builder.setTimeout(0).build();
   return { xdr: tx.toXDR(), networkPassphrase: Networks.TESTNET, summary: 'Cobro de prueba' };
 }
 
@@ -239,5 +269,119 @@ describe('DeviceWallet (#91)', () => {
       return; // Navegador sin Ed25519: aplica la ruta cifrada, probada arriba.
     }
     await assert.rejects(() => crypto.subtle.exportKey('pkcs8', key));
+  });
+
+  test('lista blanca por defecto: solo lot_passport de testnet.json, sin attestation_registry', async () => {
+    // attestation_registry es material didáctico (AGENTS.md, regla 2).
+    assert.deepEqual(DEVICE_WALLET_DEFAULT_ALLOWLIST, { [LOT_PASSPORT]: ['register_lot'] });
+    assert.equal(DEVICE_WALLET_DEFAULT_ALLOWLIST[ATTESTATION_REGISTRY], undefined);
+
+    const wallet = new DeviceWallet({ storage: new MemoryDeviceWalletStorage() });
+    const { address } = await wallet.createAccount('1234');
+    await assert.rejects(
+      () => wallet.sign(invokeTx(address, ATTESTATION_REGISTRY, 'attest'), '1234'),
+      /no es de Yucu/,
+    );
+  });
+
+  test('la lista blanca sigue a la configuración: un ID nuevo de lot_passport sí firma', async () => {
+    // Un ID de contrato válido distinto, como el que daría un redespliegue.
+    const newLotPassport = TOKEN_CONTRACT;
+    assert.deepEqual(
+      deviceWalletAllowlistFromDeployments({ contracts: { lotPassport: newLotPassport } }),
+      { [newLotPassport]: ['register_lot'] },
+    );
+    assert.deepEqual(deviceWalletAllowlistFromDeployments({}), {});
+
+    const wallet = new DeviceWallet({
+      storage: new MemoryDeviceWalletStorage(),
+      deployments: { contracts: { lotPassport: newLotPassport } },
+    });
+    const { address } = await wallet.createAccount('1234');
+    const signed = await wallet.sign(invokeTx(address, newLotPassport, 'register_lot'), '1234');
+    assert.ok(signed.length > 0);
+    // El ID anterior ya no está en la lista.
+    await assert.rejects(
+      () => wallet.sign(invokeTx(address, LOT_PASSPORT, 'register_lot'), '1234'),
+      /no es de Yucu/,
+    );
+  });
+
+  test('restaurar no sobrescribe una cuenta existente sin replace explícito', async () => {
+    const first = new DeviceWallet({ storage: new MemoryDeviceWalletStorage() });
+    const { recoveryCard } = await first.createAccount('1234');
+
+    const phone = new DeviceWallet({ storage: new MemoryDeviceWalletStorage() });
+    const existing = await phone.createAccount('9999');
+    await assert.rejects(() => phone.restoreAccount(recoveryCard, '5678'), /Ya hay una cuenta/);
+    // La cuenta que ya estaba sigue intacta.
+    assert.equal(await phone.getAddress(), existing.address);
+    await phone.sign(paymentTx(existing.address, '5'), '9999');
+
+    const replaced = await phone.restoreAccount(recoveryCard, '5678', { replace: true });
+    assert.notEqual(replaced.address, existing.address);
+    assert.equal(await phone.getAddress(), replaced.address);
+  });
+
+  test('el límite es por activo: XLM y USDC no se suman entre sí', async () => {
+    const charges: DeviceWalletChargeEvent[] = [];
+    const wallet = new DeviceWallet({
+      storage: new MemoryDeviceWalletStorage(),
+      onCharge: (event) => charges.push(event),
+    });
+    const { address } = await wallet.createAccount('1234');
+    const usdc = new Asset('USDC', Keypair.random().publicKey());
+    // 60 + 60 de activos distintos: ninguno supera el límite de 100.
+    await wallet.sign(
+      multiPaymentTx(address, [
+        { asset: Asset.native(), amount: '60' },
+        { asset: usdc, amount: '60' },
+      ]),
+      '1234',
+    );
+    assert.equal(charges.length, 1);
+    assert.equal(charges[0].amounts.XLM, 60);
+    assert.equal(charges[0].amounts[`USDC:${usdc.getIssuer()}`], 60);
+    // 60 + 60 del mismo activo sí supera el límite.
+    await assert.rejects(
+      () =>
+        wallet.sign(
+          multiPaymentTx(address, [
+            { asset: Asset.native(), amount: '60' },
+            { asset: Asset.native(), amount: '60' },
+          ]),
+          '1234',
+        ),
+      /supera el límite/,
+    );
+  });
+
+  test('un error que no es de PIN no cuenta como PIN equivocado', async () => {
+    const storage = new MemoryDeviceWalletStorage();
+    const wallet = new DeviceWallet({ storage });
+    const { address } = await wallet.createAccount('1234');
+    const record = await storage.get();
+    if (!record) throw new Error('sin registro');
+    // Registro ilegible (sal corrupta): no es culpa del PIN.
+    await storage.set({ ...record, salt: '!!!' });
+    await assert.rejects(() => wallet.sign(paymentTx(address, '10'), '1234'), /No se pudo abrir/);
+    assert.equal((await storage.get())?.failedAttempts, 0);
+    // Con el registro sano, el PIN correcto firma sin espera acumulada.
+    await storage.set(record);
+    const signed = await wallet.sign(paymentTx(address, '10'), '1234');
+    assert.ok(signed.length > 0);
+  });
+
+  test('firmas a la vez no pierden el conteo de PIN equivocados', async () => {
+    const storage = new MemoryDeviceWalletStorage();
+    const wallet = new DeviceWallet({ storage });
+    const { address } = await wallet.createAccount('1234');
+    const attempts = await Promise.allSettled(
+      Array.from({ length: 5 }, () => wallet.sign(paymentTx(address, '10'), '9999')),
+    );
+    assert.ok(attempts.every((attempt) => attempt.status === 'rejected'));
+    assert.equal((await storage.get())?.failedAttempts, 5);
+    // La espera quedó puesta aunque los 5 intentos llegaron a la vez.
+    await assert.rejects(() => wallet.sign(paymentTx(address, '10'), '1234'), /Espera/);
   });
 });

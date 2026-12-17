@@ -60,8 +60,14 @@ export interface DeviceWalletPort {
   /**
    * Recupera la cuenta en un teléfono nuevo con la tarjeta de recuperación en papel y un PIN nuevo.
    * Falla si la tarjeta no es válida. La tarjeta nunca se envía al servidor.
+   * Si ya hay una cuenta en el dispositivo, falla sin tocarla (puede no tener
+   * tarjeta y se perdería); reemplazarla exige `{ replace: true }` explícito.
    */
-  restoreAccount(recoveryCard: string, newPin: string): Promise<{ address: string }>;
+  restoreAccount(
+    recoveryCard: string,
+    newPin: string,
+    options?: { replace?: boolean },
+  ): Promise<{ address: string }>;
 }
 
 /**
